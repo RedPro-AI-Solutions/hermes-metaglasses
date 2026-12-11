@@ -19,7 +19,7 @@ class SecureSettings(context: Context) {
         set(value) = preferences.edit { putString(URL_KEY, value) }
 
     var language: String
-        get() = preferences.getString(LANGUAGE_KEY, "en") ?: "en"
+        get() = preferences.getString(LANGUAGE_KEY, "pt") ?: "pt"
         set(value) = preferences.edit { putString(LANGUAGE_KEY, value) }
 
     var wakeEnabled: Boolean

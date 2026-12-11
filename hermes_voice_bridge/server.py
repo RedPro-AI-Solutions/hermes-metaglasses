@@ -118,7 +118,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "hermes": "reachable" if self.app.hermes.health() else "unreachable",
                     "tts_provider": self.app.settings.tts_provider,
-                    "languages": ["en", "hi", "fr"],
+                    "languages": ["en", "hi", "fr", "pt"],
                 },
             )
             return

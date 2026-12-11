@@ -24,6 +24,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -34,7 +35,10 @@ import com.meta.wearable.dat.camera.photo.types.PhotoResolution
 import ai.hermes.glasses.interaction.TapToTalkEffect
 import ai.hermes.glasses.interaction.TapToTalkEvent
 import ai.hermes.glasses.interaction.TapToTalkState
+import ai.hermes.glasses.interaction.WakeMatch
+import ai.hermes.glasses.interaction.WakePhraseMatcher
 import ai.hermes.glasses.interaction.TapToTalkStateMachine
+import ai.hermes.glasses.audio.GlassesMicRecorder
 import ai.hermes.glasses.net.BridgeEndpoint
 import ai.hermes.glasses.net.HermesBridgeClient
 import ai.hermes.glasses.storage.SecureSettings
@@ -97,8 +101,22 @@ class MainActivity : ComponentActivity() {
     private var rearmJob: Job? = null
     private var questionTimerJob: Job? = null
     private var questionTimerId: Int? = null
+    private val micRecorder by lazy { GlassesMicRecorder(this) }
+    private val liveSession by lazy { ai.hermes.glasses.audio.LiveVoiceSession(this) }
+    private var captureJob: Job? = null
     private var lastArmAt = 0L
     private var speechStartedAt = 0L
+    private var lastTranscriptAt = 0L
+    private var recognizerFailedAt = 0L
+    private var cuedThisUtterance = false
+    /** Set when the wake phrase pauses the session for the chime; the stale final is dropped. */
+    private var cueOnStop = false
+    /** Last time voice wake-up was turned on or used; it turns itself off after [WAKE_IDLE_OFF_MS]. */
+    private var wakeUsedAt = 0L
+    private var ignoreTranscripts = false
+    private var holdSpeechUntil = 0L
+    private var lastCueAt = 0L
+    private val wakeMatcher = WakePhraseMatcher()
     private var restartSpeechWhenStopped = false
     private var wakeServiceRunning = false
     private var rapidRecognizerStops = 0
@@ -116,6 +134,10 @@ class MainActivity : ComponentActivity() {
      * Without it the wake-up notification is hidden, but the service still runs. A notification
      * posted while denied is not shown after a later grant, so have the service post it again.
      */
+    private val microphonePermission = registerForActivityResult(RequestPermission()) { granted ->
+        Log.i(WAKE_LOG_TAG, "phone microphone permission granted=$granted")
+    }
+
     private val notificationPermission = registerForActivityResult(RequestPermission()) { granted ->
         if (granted && wakeServiceRunning) runCatching { WakeListeningService.start(this) }
     }
@@ -140,26 +162,77 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = SecureSettings(this)
         setContentView(buildUi())
+        if (!micGranted()) microphonePermission.launch(Manifest.permission.RECORD_AUDIO) else startWakeService()
+        // Back must not finish the activity: the glasses pipeline lives here, so finishing it
+        // would silently turn voice wake-up off. Hide the app instead.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                Log.i("HermesWake", "back pressed: app hidden, glasses keep listening")
+                moveTaskToBack(true)
+            }
+        })
         populateSettings()
         wireActions()
         toneGenerator = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 70) }.getOrNull()
         // DAT leaves photos it received for an abandoned capture here; nothing transfers before init.
         File(filesDir, "recv/dat").listFiles()?.forEach(File::delete)
         File(filesDir, "photo-test").deleteRecursively()
-        if (settings.wakeEnabled) dispatch(TapToTalkEvent.EnableWake) else updateInteractionUi()
+        // Battery saver: listening for the wake phrase streams the glasses mic to the phone
+        // non-stop, so it never comes back on by itself; tapping the glasses works meanwhile.
+        settings.wakeEnabled = false
+        updateInteractionUi()
         ensureBluetoothThenInitialize()
         lifecycleScope.launch {
-            WakeListeningService.stopRequested.collect { dispatch(TapToTalkEvent.DisableWake) }
+            WakeListeningService.stopRequested.collect {
+                Log.i(WAKE_LOG_TAG, "wake off: notification stop")
+                dispatch(TapToTalkEvent.DisableWake)
+            }
         }
         lifecycleScope.launch {
             while (true) {
                 delay(SPEECH_WATCHDOG_MS)
-                if (tapToTalk.state == TapToTalkState.STANDBY) ensureFreshSpeech(STANDBY_MAX_SESSION_MS)
+                if (tapToTalk.state != TapToTalkState.STANDBY && tapToTalk.state != TapToTalkState.IDLE) {
+                    wakeUsedAt = System.currentTimeMillis()
+                }
+                if (tapToTalk.wakeEnabled && System.currentTimeMillis() - wakeUsedAt >= WAKE_IDLE_OFF_MS &&
+                    (tapToTalk.state == TapToTalkState.STANDBY || tapToTalk.state == TapToTalkState.IDLE)
+                ) {
+                    Log.i(WAKE_LOG_TAG, "wake off: battery saver after ${WAKE_IDLE_OFF_MS / 60_000} min unused")
+                    settings.wakeEnabled = false
+                    dispatch(TapToTalkEvent.DisableWake)
+                    continue
+                }
+                if (tapToTalk.state == TapToTalkState.STANDBY) {
+                    // A session the glasses silently ended hears nothing; with no transcript at
+                    // all for a while, reopen it instead of waiting out the whole session age.
+                    val heardAt = maxOf(speechStartedAt, lastTranscriptAt)
+                    val maxAge = if (System.currentTimeMillis() - heardAt >= STANDBY_DEAF_MS) 0L else STANDBY_MAX_SESSION_MS
+                    ensureFreshSpeech(maxAge)
+                } else if (tapToTalk.state == TapToTalkState.IDLE && tapToTalk.wakeEnabled && recognizerFailedAt > 0 &&
+                    System.currentTimeMillis() - recognizerFailedAt >= WAKE_RETRY_MS
+                ) {
+                    // "Hey Meta" takes the glasses mic and our session keeps ending; once it is
+                    // free again, re-arm instead of staying deaf until the app is reopened.
+                    recognizerFailedAt = 0L
+                    dispatch(TapToTalkEvent.SpeechReady)
+                }
             }
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Diagnostic without ADB: what happens to glasses taps while the app is in the background.
+        Log.i(WAKE_LOG_TAG, "app went to background (session=${deviceSession != null}, inputs=${inputs != null})")
+        runCatching {
+            ai.hermes.glasses.net.RemoteLog.uploadLater(
+                BridgeEndpoint.normalize(bridgeUrl.text.toString()), apiKey.text.toString().trim(), 90_000,
+            )
+        }
+    }
+
     override fun onDestroy() {
+        Log.i(WAKE_LOG_TAG, "activity destroyed (finishing=$isFinishing)")
         player?.release()
         player = null
         toneGenerator?.release()
@@ -213,8 +286,8 @@ class MainActivity : ComponentActivity() {
                     RegistrationState.REGISTERING -> "Connecting to Meta AI…"
                     else -> "Connect Meta glasses"
                 }
-                // With wake-up on, reconnect on launch so standby resumes without a tap.
-                if (state == RegistrationState.REGISTERED && tapToTalk.wakeEnabled && deviceSession == null) {
+                // Connect on launch so tapping the glasses works even with voice wake-up off.
+                if (state == RegistrationState.REGISTERED && deviceSession == null) {
                     requestSpeechPermission()
                 }
             }
@@ -324,6 +397,29 @@ class MainActivity : ComponentActivity() {
                 speechJobs += lifecycleScope.launch {
                     attached.transcriptions.collect { result ->
                         if (result == null) return@collect
+                        lastTranscriptAt = System.currentTimeMillis()
+                        Log.i(WAKE_LOG_TAG, "transcript final=${result.isFinal} state=${tapToTalk.state} text=${result.text}")
+                        // Chime the moment the wake phrase is heard, like "Hey Meta" does, instead of
+                        // waiting for the recognizer to finalize the whole utterance.
+                        if (ignoreTranscripts) return@collect
+                        // The glasses mute phone audio while their mic session is open, so the
+                        // moment the wake phrase alone is heard: pause the session, chime (the
+                        // original Meta AI wake sound) and reopen it for the question.
+                        if (tapToTalk.state == TapToTalkState.STANDBY && !result.isFinal && !cuedThisUtterance &&
+                            wakeMatcher.match(result.text) == WakeMatch.WakeOnly
+                        ) {
+                            cuedThisUtterance = true
+                            wakeUsedAt = System.currentTimeMillis()
+                            Log.i(WAKE_LOG_TAG, "wake phrase heard: pausing glasses mic for the chime")
+                            ignoreTranscripts = true
+                            cueOnStop = true
+                            lastCueAt = System.currentTimeMillis()
+                            holdSpeechUntil = System.currentTimeMillis() + RESTART_GAP_MS
+                            dispatch(TapToTalkEvent.FinalTranscript(result.text))
+                            speech?.takeIf { it.state.value == SpeechState.STARTED }?.stop()
+                            return@collect
+                        }
+                        if (result.isFinal) cuedThisUtterance = false
                         // Standby hears ordinary conversation; keep it off the screen.
                         transcript.text = when {
                             tapToTalk.state == TapToTalkState.STANDBY -> "Standby: listening for the wake phrase"
@@ -343,10 +439,20 @@ class MainActivity : ComponentActivity() {
                     // Only report real transitions, not the STOPPED value replayed on subscribe.
                     var previous: SpeechState? = null
                     attached.state.collect { state ->
+                        Log.i(WAKE_LOG_TAG, "speech state $previous -> $state (app ${tapToTalk.state})")
                         if (state == SpeechState.STOPPED && previous != null && previous != SpeechState.STOPPED) {
+                            if (cueOnStop) {
+                                cueOnStop = false
+                                playGlassesCue()
+                            }
                             if (restartSpeechWhenStopped) {
                                 restartSpeechWhenStopped = false
-                                startSpeech()
+                                // The glasses refuse a session reopened right after the last one
+                                // ended: it "completes" within ~0.1 s while state stays STARTED.
+                                lifecycleScope.launch {
+                                    delay(RESTART_GAP_MS)
+                                    startSpeech()
+                                }
                             }
                             onRecognizerStopped()
                         }
@@ -376,7 +482,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun attachInputs(session: DeviceSession) {
         if (inputs != null) return
-        session.addInputs(InputsConfiguration(sources = setOf(InputSource.ACTION_BUTTON), consumeBack = true)).fold(
+        session.addInputs(InputsConfiguration(sources = setOf(InputSource.ACTION_BUTTON, InputSource.CAPTOUCH), consumeBack = true)).fold(
             onSuccess = { attached ->
                 inputs = attached
                 var reachedActive = false
@@ -411,10 +517,17 @@ class MainActivity : ComponentActivity() {
                             event is InputEvent.Button &&
                                 event.button == ButtonType.ACTION -> dispatch(TapToTalkEvent.TriggerPressed)
 
-                            event is InputEvent.Select &&
-                                event.source == InputSource.ACTION_BUTTON -> dispatch(TapToTalkEvent.TriggerPressed)
+                            // Ray-Ban Meta has no action button: a tap on the right-arm touchpad
+                            // (captouch Select) is the trigger there.
+                            event is InputEvent.Select -> {
+                                Log.i(WAKE_LOG_TAG, "glasses tap: $event")
+                                dispatch(TapToTalkEvent.TriggerPressed)
+                            }
 
-                            else -> showStatus("Glasses input ignored: $event")
+                            else -> {
+                                Log.i(WAKE_LOG_TAG, "glasses input ignored: $event")
+                                showStatus("Glasses input ignored: $event")
+                            }
                         }
                     }
                 }
@@ -433,9 +546,24 @@ class MainActivity : ComponentActivity() {
     private fun startSpeech() {
         val activeSpeech = speech ?: return
         if (activeSpeech.state.value != SpeechState.STOPPED) return
+        val wait = holdSpeechUntil - System.currentTimeMillis()
+        if (wait > 0) {
+            lifecycleScope.launch {
+                delay(wait)
+                startSpeech()
+            }
+            return
+        }
         activeSpeech.start().fold(
-            onSuccess = { speechStartedAt = System.currentTimeMillis() },
-            onFailure = { error, _ -> showStatus("Could not start speech: ${error.description}") },
+            onSuccess = {
+                speechStartedAt = System.currentTimeMillis()
+                ignoreTranscripts = false
+                cuedThisUtterance = false
+            },
+            onFailure = { error, _ ->
+                ignoreTranscripts = false
+                showStatus("Could not start speech: ${error.description}")
+            },
         )
     }
 
@@ -471,6 +599,108 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun micGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * The glasses' own recognizer mangles Portuguese, so the question is recorded from the glasses
+     * mic as a Bluetooth headset and transcribed by Whisper on the notebook (bridge /v1/transcribe).
+     * Falls back to glasses speech when the headset mic or the bridge key is missing.
+     */
+    /** Live voice conversation through Gemini Live on the notebook. False = fall back to Whisper. */
+    private suspend fun runLiveConversation(key: String): Boolean {
+        val url = runCatching {
+            ai.hermes.glasses.audio.LiveVoiceSession.relayUrl(BridgeEndpoint.normalize(bridgeUrl.text.toString()))
+        }.getOrNull() ?: return false
+        Log.i(WAKE_LOG_TAG, "question via Gemini Live ($url)")
+        showStatus("Live conversation (Gemini)…")
+        val heard = StringBuilder()
+        val said = StringBuilder()
+        val result = liveSession.run(url, key) { type, text ->
+            when (type) {
+                "user" -> heard.append(text)
+                "model" -> said.append(text)
+                "tool_start" -> {
+                    Log.i(WAKE_LOG_TAG, "live -> agent: $text")
+                    runOnUiThread { showStatus("Asking Hermes…") }
+                }
+                "turn_complete" -> {
+                    val you = heard.toString().trim()
+                    val it = said.toString().trim()
+                    heard.clear(); said.clear()
+                    if (you.isNotEmpty() || it.isNotEmpty()) {
+                        Log.i(WAKE_LOG_TAG, "live turn: you=\"$you\" hermes=\"$it\"")
+                        runOnUiThread { transcript.text = "You: $you\nHermes: $it" }
+                    }
+                }
+                "error" -> Log.w(WAKE_LOG_TAG, "live error: $text")
+            }
+        }
+        return when (result) {
+            ai.hermes.glasses.audio.LiveVoiceSession.Result.Ended -> {
+                showStatus("Live conversation ended")
+                true
+            }
+            is ai.hermes.glasses.audio.LiveVoiceSession.Result.Failed -> {
+                Log.i(WAKE_LOG_TAG, "live unavailable: ${result.reason}; using Whisper")
+                false
+            }
+        }
+    }
+
+    private fun startQuestionCapture() {
+        val key = apiKey.text.toString().trim()
+        if (!micGranted() || key.isBlank() || !micRecorder.headsetAvailable()) {
+            Log.i(WAKE_LOG_TAG, "question via glasses speech (mic=${micGranted()} headset=${micRecorder.headsetAvailable()})")
+            ensureFreshSpeech(CAPTURE_MAX_SESSION_MS)
+            return
+        }
+        captureJob?.cancel()
+        captureJob = lifecycleScope.launch {
+            // Glasses speech holds the mic and mutes phone audio: close it and let the chime play.
+            ignoreTranscripts = true
+            stopSpeech()
+            val stopWait = System.currentTimeMillis()
+            while (speech?.state?.value.let { it != null && it != SpeechState.STOPPED } &&
+                System.currentTimeMillis() - stopWait < 2_000) delay(50)
+            if (cueOnStop || System.currentTimeMillis() - lastCueAt < CUE_PLAY_MS) delay(CUE_PLAY_MS)
+            val timerId = questionTimerId
+            questionTimerJob?.cancel()
+            if (runLiveConversation(key)) {
+                if (tapToTalk.state == TapToTalkState.LISTENING) timerId?.let { dispatch(TapToTalkEvent.QuestionTimeout(it)) }
+                return@launch
+            }
+            Log.i(WAKE_LOG_TAG, "question via glasses headset mic + Whisper")
+            showStatus("Listening through the glasses mic…")
+            when (val result = micRecorder.record()) {
+                is GlassesMicRecorder.Result.Unavailable -> {
+                    Log.i(WAKE_LOG_TAG, "headset mic unavailable: ${result.reason}; using glasses speech")
+                    ensureFreshSpeech(CAPTURE_MAX_SESSION_MS)
+                    timerId?.let(::startQuestionTimer)
+                }
+                GlassesMicRecorder.Result.NoSpeech -> timerId?.let { dispatch(TapToTalkEvent.QuestionTimeout(it)) }
+                is GlassesMicRecorder.Result.Speech -> {
+                    showStatus("Transcribing on the notebook…")
+                    val startedAt = System.currentTimeMillis()
+                    val text = runCatching {
+                        withContext(Dispatchers.IO) {
+                            HermesBridgeClient(BridgeEndpoint.normalize(bridgeUrl.text.toString()), key)
+                                .transcribe(result.wav, selectedLanguage())
+                        }
+                    }.onFailure { showStatus("Transcription failed: ${it.message}") }.getOrNull().orEmpty()
+                    Log.i(WAKE_LOG_TAG, "whisper ${System.currentTimeMillis() - startedAt} ms: $text")
+                    if (tapToTalk.state != TapToTalkState.LISTENING) return@launch
+                    if (text.isBlank()) {
+                        timerId?.let { dispatch(TapToTalkEvent.QuestionTimeout(it)) }
+                    } else {
+                        transcript.text = "You: $text"
+                        dispatch(TapToTalkEvent.FinalTranscript(text))
+                    }
+                }
+            }
+        }
+    }
+
     private fun stopSpeech() {
         restartSpeechWhenStopped = false
         speech?.takeIf { it.state.value != SpeechState.STOPPED }?.stop()
@@ -495,6 +725,7 @@ class MainActivity : ComponentActivity() {
             if (rapidRecognizerStops >= MAX_RAPID_STOPS) {
                 rapidRecognizerStops = 0
                 showStatus("Wake standby stopped: glasses speech keeps ending immediately")
+                recognizerFailedAt = System.currentTimeMillis()
                 dispatch(TapToTalkEvent.RecognizerFailed)
                 return
             }
@@ -525,8 +756,10 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleWake() {
         val enable = !tapToTalk.wakeEnabled
+        Log.i(WAKE_LOG_TAG, "wake toggled in app: on=$enable")
         settings.wakeEnabled = enable
         if (enable) {
+            wakeUsedAt = System.currentTimeMillis()
             dispatch(TapToTalkEvent.EnableWake)
             if (speech == null) connectGlasses()
         } else {
@@ -536,10 +769,23 @@ class MainActivity : ComponentActivity() {
 
     /** Applies the effects of a tap-to-talk transition, then refreshes the UI to match. */
     private fun dispatch(event: TapToTalkEvent) {
+        if (event is TapToTalkEvent.TriggerPressed) {
+            Log.i(WAKE_LOG_TAG, "trigger pressed (state=${tapToTalk.state}, resumed=${lifecycle.currentState})")
+            if (tapToTalk.state == TapToTalkState.IDLE || tapToTalk.state == TapToTalkState.STANDBY) {
+                playRawCue(R.raw.on_cue, "on-cue.wav")
+            }
+            runCatching {
+                ai.hermes.glasses.net.RemoteLog.uploadLater(
+                    BridgeEndpoint.normalize(bridgeUrl.text.toString()), apiKey.text.toString().trim(), 40_000,
+                )
+            }
+        }
         applyTapToTalkEffects(tapToTalk.on(event))
         // "Stop listening" can turn wake-up off by voice; keep the saved toggle and service in step.
         if (settings.wakeEnabled != tapToTalk.wakeEnabled) settings.wakeEnabled = tapToTalk.wakeEnabled
-        if (tapToTalk.wakeEnabled) startWakeService() else stopWakeService()
+        // Kept up while the app lives (not only for wake-up): it lets the hidden app record the
+        // question through the glasses mic after a tap on the glasses.
+        startWakeService()
         updateInteractionUi()
     }
 
@@ -547,19 +793,73 @@ class MainActivity : ComponentActivity() {
         effects.forEach { effect ->
             when (effect) {
                 // Leave room in the session for a whole question before the ~60 s cutoff.
-                TapToTalkEffect.StartListening -> ensureFreshSpeech(CAPTURE_MAX_SESSION_MS)
-                TapToTalkEffect.StopListening -> stopSpeech()
+                TapToTalkEffect.StartListening -> startQuestionCapture()
+                TapToTalkEffect.StopListening -> {
+                    captureJob?.cancel()
+                    stopSpeech()
+                }
                 is TapToTalkEffect.Submit -> handleSubmitEffect(effect.text, effect.withImage)
                 TapToTalkEffect.PlayReadyCue -> playCue(ToneGenerator.TONE_PROP_ACK)
                 TapToTalkEffect.PlayCapturedCue -> playCue(ToneGenerator.TONE_PROP_BEEP)
-                TapToTalkEffect.PlayCancelCue -> playCue(ToneGenerator.TONE_PROP_NACK)
-                TapToTalkEffect.PlayWakeCue -> playCue(ToneGenerator.TONE_PROP_BEEP2)
+                TapToTalkEffect.PlayCancelCue -> playRawCue(R.raw.off_cue, "off-cue.wav")
+                TapToTalkEffect.PlayWakeCue ->
+                    if (System.currentTimeMillis() - lastCueAt > CUE_DEDUP_MS) playGlassesCue()
                 TapToTalkEffect.ArmWake -> scheduleRearm()
                 TapToTalkEffect.DisarmWake -> {
                     rearmJob?.cancel()
                     stopSpeech()
                 }
                 is TapToTalkEffect.StartQuestionTimer -> startQuestionTimer(effect.id)
+            }
+        }
+    }
+
+    private var cuePlayer: MediaPlayer? = null
+
+    /**
+     * A 120 ms ToneGenerator beep is swallowed while the Bluetooth link to the glasses wakes up,
+     * so the wake cue is a WAV (silent lead-in + two-note chime) on the same assistant route the
+     * answers use, which the glasses do play.
+     */
+    private fun playGlassesCue() {
+        lastCueAt = System.currentTimeMillis()
+        runCatching {
+            val file = File(cacheDir, "wake-cue-meta.wav")
+            if (!file.exists()) file.writeBytes(resources.openRawResource(R.raw.wake_cue).use { it.readBytes() })
+            cuePlayer?.release()
+            cuePlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                setDataSource(file.absolutePath)
+                setOnCompletionListener { it.release(); if (cuePlayer === it) cuePlayer = null }
+                prepare()
+                start()
+            }
+        }
+    }
+
+    /** Distinct cues: a rising sweep when listening starts, a falling sweep when it ends. */
+    private fun playRawCue(res: Int, name: String) {
+        lastCueAt = System.currentTimeMillis()
+        runCatching {
+            val file = File(cacheDir, name)
+            if (!file.exists()) file.writeBytes(resources.openRawResource(res).use { it.readBytes() })
+            cuePlayer?.release()
+            cuePlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                setDataSource(file.absolutePath)
+                setOnCompletionListener { it.release(); if (cuePlayer === it) cuePlayer = null }
+                prepare()
+                start()
             }
         }
     }
@@ -577,9 +877,9 @@ class MainActivity : ComponentActivity() {
             TapToTalkState.LISTENING -> "Listening on glasses (tap again to cancel)"
             TapToTalkState.BUSY -> "Asking Hermes…"
         }
-        wakeButton.text = if (tapToTalk.wakeEnabled) "Turn off voice wake-up" else "Turn on voice wake-up (experimental)"
+        wakeButton.text = if (tapToTalk.wakeEnabled) "Desligar escuta por voz" else "Ligar escuta por voz (desliga em 10 min sem uso)"
         interactionStatus.text = when {
-            state == TapToTalkState.STANDBY -> "Glasses state: standby — say “Hey Hermes”"
+            state == TapToTalkState.STANDBY -> "Glasses state: standby — say “Oi, Hermes”"
             state == TapToTalkState.IDLE && tapToTalk.wakeEnabled -> "Glasses state: idle — wake-up waits for glasses speech"
             else -> "Glasses state: ${state.name.lowercase()}"
         }
@@ -754,9 +1054,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun selectedLanguage(): String = when (language.selectedItemPosition) {
-        1 -> "hi"
-        2 -> "fr"
-        else -> "en"
+        1 -> "en"
+        2 -> "hi"
+        3 -> "fr"
+        else -> "pt"
     }
 
     private fun saveSettings(url: String, key: String) {
@@ -768,7 +1069,7 @@ class MainActivity : ComponentActivity() {
     private fun populateSettings() {
         bridgeUrl.setText(settings.bridgeUrl)
         apiKey.setText(settings.loadApiKey())
-        language.setSelection(when (settings.language) { "hi" -> 1; "fr" -> 2; else -> 0 })
+        language.setSelection(when (settings.language) { "en" -> 1; "hi" -> 2; "fr" -> 3; else -> 0 })
     }
 
     private fun wireActions() {
@@ -792,6 +1093,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showStatus(message: String) {
+        Log.i(WAKE_LOG_TAG, "status: $message")
         status.text = message
     }
 
@@ -821,7 +1123,7 @@ class MainActivity : ComponentActivity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("English", "हिन्दी", "Français"),
+                listOf("Português", "English", "हिन्दी", "Français"),
             )
         }
         content.addView(language, rowParams())
@@ -831,12 +1133,14 @@ class MainActivity : ComponentActivity() {
         listenButton = Button(this).apply { text = "Start glasses listening" }
         content.addView(registrationButton, rowParams())
         content.addView(listenButton, rowParams())
-        wakeButton = Button(this).apply { text = "Turn on voice wake-up (experimental)" }
+        wakeButton = Button(this).apply { text = "Ligar escuta por voz (desliga em 10 min sem uso)" }
         content.addView(wakeButton, rowParams())
 
         updateAppButton = Button(this).apply {
             text = "Update Meta AI app on glasses"
-            visibility = View.GONE
+            // Sempre visível: o erro de sessão START_ERROR_DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED
+            // não passa por handleGlassesError.
+            visibility = View.VISIBLE
         }
         content.addView(updateAppButton, rowParams())
 
@@ -892,14 +1196,21 @@ class MainActivity : ComponentActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        const val REARM_DELAY_MS = 300L
+        const val REARM_DELAY_MS = 1_500L
+        const val RESTART_GAP_MS = 1_500L
+        const val CUE_PLAY_MS = 900L
+        const val STANDBY_DEAF_MS = 12_000L
+        const val WAKE_RETRY_MS = 15_000L
+        const val WAKE_IDLE_OFF_MS = 10 * 60_000L
+        const val CUE_DEDUP_MS = 5_000L
         const val SPEECH_WATCHDOG_MS = 5_000L
         const val STANDBY_MAX_SESSION_MS = 50_000L
         const val CAPTURE_MAX_SESSION_MS = 40_000L
         const val RAPID_STOP_MS = 1_500L
         const val MAX_RAPID_STOPS = 5
-        const val QUESTION_SILENCE_MS = 8_000L
+        const val QUESTION_SILENCE_MS = 12_000L
         const val PHOTO_LOG_TAG = "HermesPhoto"
+        const val WAKE_LOG_TAG = "HermesWake"
         val RECONNECT_DELAYS_MS = longArrayOf(3_000, 5_000, 10_000, 30_000, 60_000)
 
         /** 720×1280, about 140 KB HEIC: about 5 s over the glasses' Bluetooth link (Phase 0). */

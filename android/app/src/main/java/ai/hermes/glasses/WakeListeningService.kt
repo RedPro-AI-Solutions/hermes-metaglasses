@@ -37,7 +37,12 @@ class WakeListeningService : Service() {
         }
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            // The microphone type lets the app record the question through the glasses while hidden.
+            val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                (if (micGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+            startForeground(NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -77,12 +82,11 @@ class WakeListeningService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_hermes)
-            .setContentTitle("Listening for “Hey Hermes”")
-            .setContentText("On your glasses. Say “Hey Hermes, stop listening” or tap Stop.")
+            .setContentTitle("Hermes ligado ao óculos")
+            .setContentText("Toque no óculos e fale. Para desligar, feche o app Hermes Glasses.")
             .setContentIntent(open)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
     }
 

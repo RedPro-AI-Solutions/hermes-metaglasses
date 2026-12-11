@@ -52,18 +52,35 @@ class WakePhraseMatcher(
     nameVariants: List<String> = DEFAULT_NAME_VARIANTS,
 ) {
     private val names: List<List<String>> = nameVariants.map(::foldedWords)
+    private val fuzzyName: Regex? = if (nameVariants == DEFAULT_NAME_VARIANTS) FUZZY_NAME else null
 
     fun match(transcript: String): WakeMatch {
         val tokens = words(transcript)
         var index = 0
         while (index < tokens.size && tokens[index].key in FILLERS) index++
-        if (index >= tokens.size || tokens[index].key !in greetings) return WakeMatch.None
-        index++
-        val name = names.firstOrNull { variant -> startsWith(tokens, index, variant) } ?: return WakeMatch.None
+        if (index >= tokens.size) return WakeMatch.None
+        if (tokens[index].key in greetings) {
+            index++
+        } else if (fuzzyName == null || tokens[index].key !in MERGED_GREETING && !nameLike(tokens[index].key)) {
+            return WakeMatch.None
+        } else if (tokens[index].key in MERGED_GREETING) {
+            // "Hey Hermes" heard as one word ("Heys"): the whole phrase was said.
+            val end = tokens[index].end
+            val question = transcript.substring(end).trimStart { !it.isLetterOrDigit() }.trimEnd()
+            return if (question.isEmpty()) WakeMatch.WakeOnly else WakeMatch.WakeWithQuestion(question)
+        }
+        // The pt-BR recognizer often drops the greeting ("Wermes."), so a name-like first word
+        // wakes too, but only for the default Hermes names.
+        val name = names.firstOrNull { variant -> startsWith(tokens, index, variant) }
+            ?: tokens.getOrNull(index)?.key?.takeIf { fuzzyName != null && (fuzzyName.matches(it) || nameLike(it)) }?.let { listOf(it) }
+            ?: return WakeMatch.None
         val phraseEnd = tokens[index + name.size - 1].end
         val question = transcript.substring(phraseEnd).trimStart { !it.isLetterOrDigit() }.trimEnd()
         return if (question.isEmpty()) WakeMatch.WakeOnly else WakeMatch.WakeWithQuestion(question)
     }
+
+    private fun nameLike(word: String): Boolean =
+        word.length in 4..7 && NAME_ANCHORS.any { editDistance(word, it) <= 2 }
 
     private fun startsWith(tokens: List<Word>, from: Int, variant: List<String>): Boolean =
         variant.isNotEmpty() &&
@@ -73,11 +90,29 @@ class WakePhraseMatcher(
     private class Word(val key: String, val end: Int)
 
     companion object {
-        val DEFAULT_GREETINGS = setOf("hey", "hi", "hay", "he", "ok", "okay")
+        val DEFAULT_GREETINGS = setOf("hey", "hi", "hay", "he", "ok", "okay", "ei", "oi", "ola", "e ai")
         val DEFAULT_NAME_VARIANTS = listOf(
-            "hermes", "herms", "hermis", "hermies", "hermez", "her mees", "her mes", "her maze",
+            "hermes", "herms", "hermis", "hermies", "hermez", "her mees", "her mes", "her maze", "ermes", "hermi", "ermis",
         )
-        private val FILLERS = setOf("um", "uh", "erm", "oh", "so")
+        /** Glasses transcripts mangle the first consonant: "lermes", "germes", "mermes", "érmis". */
+        private val FUZZY_NAME = Regex("[a-z]?h?erm[eiy]?[sz]")
+        private val NAME_ANCHORS = listOf("hermes", "ermes")
+        private val MERGED_GREETING = setOf("heys", "heis", "eis", "oiermes")
+
+        private fun editDistance(a: String, b: String): Int {
+            var prev = IntArray(b.length + 1) { it }
+            for (i in 1..a.length) {
+                val cur = IntArray(b.length + 1)
+                cur[0] = i
+                for (j in 1..b.length) {
+                    cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+                }
+                prev = cur
+            }
+            return prev[b.length]
+        }
+
+        private val FILLERS = setOf("um", "uh", "erm", "oh", "so", "e", "ah", "tipo")
 
         private fun words(text: String): List<Word> =
             WORD.findAll(text).map { Word(fold(it.value), it.range.last + 1) }.toList()

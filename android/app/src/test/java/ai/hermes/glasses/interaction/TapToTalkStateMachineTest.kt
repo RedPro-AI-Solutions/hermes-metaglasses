@@ -15,7 +15,15 @@ class TapToTalkStateMachineTest {
         val machine = TapToTalkStateMachine()
         val effects = machine.on(TapToTalkEvent.TriggerPressed)
         assertEquals(TapToTalkState.LISTENING, machine.state)
-        assertEquals(listOf(TapToTalkEffect.StartListening), effects)
+        assertEquals(listOf(TapToTalkEffect.StartListening, TapToTalkEffect.StartQuestionTimer(1)), effects)
+    }
+
+    @Test
+    fun tappedCaptureTimesOutToIdle() {
+        val machine = TapToTalkStateMachine()
+        machine.on(TapToTalkEvent.TriggerPressed)
+        machine.on(TapToTalkEvent.QuestionTimeout(1))
+        assertEquals(TapToTalkState.IDLE, machine.state)
     }
 
     @Test
@@ -211,10 +219,10 @@ class TapToTalkStateMachineTest {
     }
 
     @Test
-    fun tappedCaptureIsNotRestartedWhenRecognizerStops() {
+    fun tappedCaptureIsRestartedWhenRecognizerStops() {
         val machine = TapToTalkStateMachine()
         machine.on(TapToTalkEvent.TriggerPressed)
-        assertEquals(emptyList<TapToTalkEffect>(), machine.on(TapToTalkEvent.RecognizerStopped))
+        assertEquals(listOf(TapToTalkEffect.StartListening), machine.on(TapToTalkEvent.RecognizerStopped))
     }
 
     @Test

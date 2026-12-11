@@ -11,6 +11,7 @@ LANGUAGE_INSTRUCTIONS = {
     "en": "Answer in natural English.",
     "hi": "Answer in natural Hindi, using Devanagari script unless the user asks otherwise.",
     "fr": "Answer in natural French.",
+    "pt": "Responda em português do Brasil, natural, curto e falado.",
 }
 
 

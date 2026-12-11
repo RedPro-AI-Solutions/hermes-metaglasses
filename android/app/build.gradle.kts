@@ -19,10 +19,15 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        manifestPlaceholders["mwdat_application_id"] =
-            localProperties.getProperty("mwdat_application_id", "0")
-        manifestPlaceholders["mwdat_client_token"] =
-            localProperties.getProperty("mwdat_client_token", "0")
+        // Como recurso de texto: "0" literal no manifesto vira inteiro e o kit da Meta não lê.
+        resValue("string", "mwdat_application_id",
+            localProperties.getProperty("mwdat_application_id", "0"))
+        resValue("string", "mwdat_client_token",
+            localProperties.getProperty("mwdat_client_token", "0"))
+    }
+
+    buildFeatures {
+        resValues = true
     }
 
     buildTypes {
@@ -50,11 +55,12 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.11.0")
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
-    implementation("com.meta.wearable:mwdat-core:1.0.0")
-    implementation("com.meta.wearable:mwdat-speech:1.0.0")
-    implementation("com.meta.wearable:mwdat-inputs:1.0.0")
-    implementation("com.meta.wearable:mwdat-camera:1.0.0")
+    implementation("com.meta.wearable:mwdat-core:1.1.1")
+    implementation("com.meta.wearable:mwdat-speech:1.1.1")
+    implementation("com.meta.wearable:mwdat-inputs:1.1.1")
+    implementation("com.meta.wearable:mwdat-camera:1.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
 }

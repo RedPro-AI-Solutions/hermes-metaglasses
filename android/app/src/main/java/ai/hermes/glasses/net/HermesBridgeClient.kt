@@ -52,6 +52,21 @@ class HermesBridgeClient(
         }
     }
 
+    /** Sends a recorded question to the bridge's own recognizer (Whisper on the notebook). */
+    fun transcribe(wav: ByteArray, language: String): String {
+        require(apiKey.isNotBlank()) { "Enter the bridge API key" }
+        val connection = open("/v1/transcribe?language=$language", "POST", authenticated = true)
+        connection.connectTimeout = 4_000
+        connection.readTimeout = 20_000
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "audio/wav")
+        connection.outputStream.use { it.write(wav) }
+        return connection.useResponse { status, body ->
+            if (status !in 200..299) throw BridgeException(errorMessage(status, body))
+            JSONObject(body).optString("text").trim()
+        }
+    }
+
     fun downloadAudio(path: String, destination: File): File {
         require(path.startsWith("/v1/audio/")) { "Unexpected audio URL" }
         val connection = open(path, "GET", authenticated = true)

@@ -100,8 +100,15 @@ class TapToTalkStateMachine(private val wakePhrase: WakePhraseMatcher = WakePhra
         event: TapToTalkEvent,
     ): Pair<TapToTalkState, List<TapToTalkEffect>> = when (event) {
         is TapToTalkEvent.TriggerPressed -> when (current) {
-            TapToTalkState.IDLE ->
-                TapToTalkState.LISTENING to listOf(TapToTalkEffect.StartListening)
+            TapToTalkState.IDLE -> {
+                // A tapped capture is bounded too: otherwise a recognizer that ends without a
+                // final transcript leaves the app stuck in LISTENING.
+                questionTimerId++
+                TapToTalkState.LISTENING to listOf(
+                    TapToTalkEffect.StartListening,
+                    TapToTalkEffect.StartQuestionTimer(questionTimerId),
+                )
+            }
             TapToTalkState.STANDBY -> startHandsFreeCapture(cue = null)
             TapToTalkState.LISTENING ->
                 restingState() to listOf(TapToTalkEffect.StopListening, TapToTalkEffect.PlayCancelCue) + armIfResting()
@@ -196,7 +203,7 @@ class TapToTalkStateMachine(private val wakePhrase: WakePhraseMatcher = WakePhra
 
         is TapToTalkEvent.RecognizerStopped -> when {
             current == TapToTalkState.STANDBY -> current to listOf(TapToTalkEffect.ArmWake)
-            current == TapToTalkState.LISTENING && handsFreeCapture ->
+            current == TapToTalkState.LISTENING ->
                 current to listOf(TapToTalkEffect.StartListening)
             else -> current to emptyList()
         }
@@ -215,7 +222,7 @@ class TapToTalkStateMachine(private val wakePhrase: WakePhraseMatcher = WakePhra
         }
 
         is TapToTalkEvent.QuestionTimeout ->
-            if (current == TapToTalkState.LISTENING && handsFreeCapture && event.id == questionTimerId) {
+            if (current == TapToTalkState.LISTENING && event.id == questionTimerId) {
                 restingState() to listOf(TapToTalkEffect.StopListening, TapToTalkEffect.PlayCancelCue) +
                     armIfResting()
             } else {

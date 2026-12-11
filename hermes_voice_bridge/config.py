@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 
-SUPPORTED_LANGUAGES = frozenset({"en", "hi", "fr"})
+SUPPORTED_LANGUAGES = frozenset({"en", "hi", "fr", "pt"})
 
 
 def _positive_int(name: str, default: int) -> int:
@@ -61,6 +61,7 @@ class Settings:
                 "en": os.environ.get("TTS_VOICE_EN", "Samantha").strip(),
                 "hi": os.environ.get("TTS_VOICE_HI", "Lekha").strip(),
                 "fr": os.environ.get("TTS_VOICE_FR", "Thomas").strip(),
+                "pt": os.environ.get("TTS_VOICE_PT", "Luciana").strip(),
             },
             max_image_bytes=_positive_int("MAX_IMAGE_BYTES", 3_000_000),
         )
@@ -101,5 +102,5 @@ class Settings:
 def normalize_language(value: object) -> str:
     language = str(value or "en").strip().lower().split("-", 1)[0]
     if language not in SUPPORTED_LANGUAGES:
-        raise ValueError("language must be one of: en, hi, fr")
+        raise ValueError("language must be one of: en, hi, fr, pt")
     return language

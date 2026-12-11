@@ -43,7 +43,8 @@ class WakePhraseMatcherTest {
     @Test
     fun ordinaryMentionsDoNotWake() {
         assertEquals(WakeMatch.None, matcher.match("I bought a scarf at Hermes"))
-        assertEquals(WakeMatch.None, matcher.match("Hermes what time is it"))
+        // Opening with the name alone wakes on purpose: the pt-BR recognizer often drops the greeting.
+        assertEquals(WakeMatch.WakeWithQuestion("what time is it"), matcher.match("Hermes what time is it"))
         assertEquals(WakeMatch.None, matcher.match("hey there"))
         assertEquals(WakeMatch.None, matcher.match("they said hey hermes yesterday"))
         assertEquals(WakeMatch.None, matcher.match("hey hermeneutics is hard"))
@@ -65,5 +66,14 @@ class WakePhraseMatcherTest {
         assertEquals(VoiceCommand.STOP_LISTENING, VoiceCommand.parse("Stop listening!"))
         assertEquals(null, VoiceCommand.parse("stop the timer in five minutes"))
         assertEquals(null, VoiceCommand.parse("how do I cancel my subscription"))
+    }
+
+    @Test
+    fun manglesOfTheNameFromGlassesTranscriptsStillWake() {
+        val matcher = WakePhraseMatcher()
+        for (heard in listOf("Oi, lermes.", "Oi, ermes.", "Ei germes", "Oi mermes, que horas são?", "Wermes.", "Heys.", "Wermes, que horas são?")) {
+            assert(matcher.match(heard) != WakeMatch.None) { heard }
+        }
+        assertEquals(WakeMatch.None, matcher.match("Oi, mesa."))
     }
 }
