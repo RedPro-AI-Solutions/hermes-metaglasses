@@ -1,5 +1,16 @@
 # Ray-Ban Meta Glasses + Hermes
 
+> 🇧🇷 **Em português:** o guia completo, do cadastro como desenvolvedor da Meta até a solução dos
+> problemas que encontramos (microfone mudo, Modo Desenvolvedor, gatilhos, segundo plano), está em
+> **[docs/GUIA-PT-BR.md](docs/GUIA-PT-BR.md)**. Comece por lá.
+>
+> Resumo do caminho: (1) conta verificada na Meta Wearables Developer Center ligada à conta dos óculos;
+> (2) Modo Desenvolvedor no app Meta AI + instalar o DAT nos óculos; (3) Tailscale no computador e no
+> celular; (4) Hermes com a API em 127.0.0.1:8642; (5) `.env` + ponte (8788) e relay Gemini Live (8791)
+> como serviço; (6) compilar e instalar o app; (7) no app, engrenagem: endereço `http://<IP-Tailscale>:8788`
+> e a `BRIDGE_API_KEY`; (8) dois cliques no botão de captura dos óculos para falar com o seu agente.
+
+
 Connect your Ray-Ban Meta glasses to your own Hermes AI agent instead of
 Meta's built in assistant. Ask it something out loud on the glasses, it
 thinks with your own Hermes agent, and answers back in your own cloned voice.
