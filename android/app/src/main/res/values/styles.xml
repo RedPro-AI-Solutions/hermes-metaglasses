@@ -1,9 +1,9 @@
 <resources>
-    <style name="Theme.HermesGlasses" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#275DAD</item>
-        <item name="android:navigationBarColor">#F4F1EA</item>
-        <item name="android:statusBarColor">#F4F1EA</item>
-        <item name="android:windowLightStatusBar">true</item>
+    <style name="Theme.HermesGlasses" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#9673F1</item>
+        <item name="android:windowBackground">#1C202B</item>
+        <item name="android:navigationBarColor">#171B24</item>
+        <item name="android:statusBarColor">#1D212C</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

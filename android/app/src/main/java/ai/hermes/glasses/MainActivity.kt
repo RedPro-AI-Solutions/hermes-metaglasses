@@ -162,11 +162,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = SecureSettings(this)
         setContentView(buildUi())
+        updateGreeting()
         if (!micGranted()) microphonePermission.launch(Manifest.permission.RECORD_AUDIO) else startWakeService()
         // Back must not finish the activity: the glasses pipeline lives here, so finishing it
         // would silently turn voice wake-up off. Hide the app instead.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (advOverlay?.visibility == View.VISIBLE) { advClose?.invoke(); return }
                 Log.i("HermesWake", "back pressed: app hidden, glasses keep listening")
                 moveTaskToBack(true)
             }
@@ -278,13 +280,14 @@ class MainActivity : ComponentActivity() {
 
     private fun onDatReady() {
         datInitialized = true
-        showStatus("Meta toolkit ready")
+        showStatus("Pronto")
         lifecycleScope.launch {
             Wearables.registrationState.collect { state ->
+                setLed(registrationButton, when (state) { RegistrationState.REGISTERED -> 1; RegistrationState.REGISTERING -> 2; else -> 0 })
                 registrationButton.text = when (state) {
-                    RegistrationState.REGISTERED -> "Meta AI connected"
-                    RegistrationState.REGISTERING -> "Connecting to Meta AI…"
-                    else -> "Connect Meta glasses"
+                    RegistrationState.REGISTERED -> "Óculos conectados"
+                    RegistrationState.REGISTERING -> "Conectando aos óculos…"
+                    else -> "Conectar óculos"
                 }
                 // Connect on launch so tapping the glasses works even with voice wake-up off.
                 if (state == RegistrationState.REGISTERED && deviceSession == null) {
@@ -313,7 +316,7 @@ class MainActivity : ComponentActivity() {
                     if (state == PermissionStatus.Granted) startDeviceSession()
                     else datMicrophonePermission.launch(DatPermission.MICROPHONE)
                 },
-                onFailure = { error, _ -> showStatus("Permission check failed: ${error.description}") },
+                onFailure = { error, _ -> showStatus("Óculos desligados ou fora do alcance. Ponha no rosto ou abra a case.") },
             )
         }
     }
@@ -333,7 +336,8 @@ class MainActivity : ComponentActivity() {
                     }
                     launch {
                         created.state.collect { state ->
-                            showStatus("Glasses session: ${state.name.lowercase()}")
+                            Log.i(WAKE_LOG_TAG, "DIAG session state: $state (lifecycle=${lifecycle.currentState})")
+                            showStatus("Sessão dos óculos: ${state.name.lowercase()}")
                             when (state) {
                                 DeviceSessionState.STARTED -> {
                                     reconnectAttempts = 0
@@ -373,7 +377,7 @@ class MainActivity : ComponentActivity() {
         if (!tapToTalk.wakeEnabled || isFinishing || reconnectJob?.isActive == true) return
         val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
         reconnectAttempts++
-        showStatus("Glasses disconnected; reconnecting in ${delayMs / 1000} s")
+        showStatus("Óculos desconectados. Reconectando em ${delayMs / 1000} s")
         reconnectJob = lifecycleScope.launch {
             delay(delayMs)
             if (tapToTalk.wakeEnabled && deviceSession == null &&
@@ -482,12 +486,13 @@ class MainActivity : ComponentActivity() {
      */
     private fun attachInputs(session: DeviceSession) {
         if (inputs != null) return
-        session.addInputs(InputsConfiguration(sources = setOf(InputSource.ACTION_BUTTON, InputSource.CAPTOUCH), consumeBack = true)).fold(
+        session.addInputs(InputsConfiguration(sources = setOf(InputSource.ACTION_BUTTON, InputSource.CAPTOUCH, InputSource.CAPTURE_BUTTON), consumeBack = true)).fold(
             onSuccess = { attached ->
                 inputs = attached
                 var reachedActive = false
                 inputJobs += lifecycleScope.launch {
                     attached.state.collect { state ->
+                        Log.i(WAKE_LOG_TAG, "DIAG inputs state: $state")
                         when (state) {
                             InputsState.ACTIVE -> reachedActive = true
                             // INACTIVE is also the birth state and is replayed to a new
@@ -508,6 +513,7 @@ class MainActivity : ComponentActivity() {
                 }
                 inputJobs += lifecycleScope.launch {
                     attached.events.collect { event ->
+                        Log.i(WAKE_LOG_TAG, "DIAG input event: $event")
                         // The action button surfaces as InputEvent.Button with
                         // ButtonType.ACTION (per the DAT 1.0 ButtonType docs: captouch nav/select
                         // arrive as Nav/Select, and capture-button presses as Capture, NOT as
@@ -516,6 +522,34 @@ class MainActivity : ComponentActivity() {
                         when {
                             event is InputEvent.Button &&
                                 event.button == ButtonType.ACTION -> dispatch(TapToTalkEvent.TriggerPressed)
+
+                            // Botão de captura: clique simples fica para a foto; duplo e segurar abrem o Hermes.
+                            event is InputEvent.Capture && event.pressType == com.meta.wearable.dat.inputs.types.CapturePressType.HOLD -> {
+                                pendingPhoto?.cancel()
+                                Log.i(WAKE_LOG_TAG, "capture hold: toggle video")
+                                toggleVideo()
+                            }
+
+                            event is InputEvent.Capture && event.pressType == com.meta.wearable.dat.inputs.types.CapturePressType.DOUBLE_PRESS -> {
+                                pendingPhoto?.cancel()
+                                Log.i(WAKE_LOG_TAG, "capture button trigger: $event")
+                                dispatch(TapToTalkEvent.TriggerPressed)
+                            }
+
+                            // Clique simples no botao de captura: o app tira a foto e salva na galeria.
+                            event is InputEvent.Capture && event.pressType == com.meta.wearable.dat.inputs.types.CapturePressType.SHORT_PRESS -> {
+                                if (videoStop != null) {
+                                    Log.i(WAKE_LOG_TAG, "capture short press: stop video")
+                                    videoStop?.complete(Unit)
+                                    return@collect
+                                }
+                                Log.i(WAKE_LOG_TAG, "capture short press: photo in 700 ms unless a double/hold follows")
+                                pendingPhoto?.cancel()
+                                pendingPhoto = lifecycleScope.launch {
+                                    kotlinx.coroutines.delay(700)
+                                    takePhotoToGallery()
+                                }
+                            }
 
                             // Ray-Ban Meta has no action button: a tap on the right-arm touchpad
                             // (captouch Select) is the trigger there.
@@ -613,7 +647,7 @@ class MainActivity : ComponentActivity() {
             ai.hermes.glasses.audio.LiveVoiceSession.relayUrl(BridgeEndpoint.normalize(bridgeUrl.text.toString()))
         }.getOrNull() ?: return false
         Log.i(WAKE_LOG_TAG, "question via Gemini Live ($url)")
-        showStatus("Live conversation (Gemini)…")
+        showStatus("Conversando com o Hermes…")
         val heard = StringBuilder()
         val said = StringBuilder()
         val result = liveSession.run(url, key) { type, text ->
@@ -630,7 +664,7 @@ class MainActivity : ComponentActivity() {
                     heard.clear(); said.clear()
                     if (you.isNotEmpty() || it.isNotEmpty()) {
                         Log.i(WAKE_LOG_TAG, "live turn: you=\"$you\" hermes=\"$it\"")
-                        runOnUiThread { transcript.text = "You: $you\nHermes: $it" }
+                        runOnUiThread { transcript.text = "Você: $you\nHermes: $it" }
                     }
                 }
                 "error" -> Log.w(WAKE_LOG_TAG, "live error: $text")
@@ -638,7 +672,7 @@ class MainActivity : ComponentActivity() {
         }
         return when (result) {
             ai.hermes.glasses.audio.LiveVoiceSession.Result.Ended -> {
-                showStatus("Live conversation ended")
+                showStatus("Conversa encerrada")
                 true
             }
             is ai.hermes.glasses.audio.LiveVoiceSession.Result.Failed -> {
@@ -671,7 +705,7 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             Log.i(WAKE_LOG_TAG, "question via glasses headset mic + Whisper")
-            showStatus("Listening through the glasses mic…")
+            showStatus("Ouvindo pelos óculos…")
             when (val result = micRecorder.record()) {
                 is GlassesMicRecorder.Result.Unavailable -> {
                     Log.i(WAKE_LOG_TAG, "headset mic unavailable: ${result.reason}; using glasses speech")
@@ -693,7 +727,7 @@ class MainActivity : ComponentActivity() {
                     if (text.isBlank()) {
                         timerId?.let { dispatch(TapToTalkEvent.QuestionTimeout(it)) }
                     } else {
-                        transcript.text = "You: $text"
+                        transcript.text = "Você: $text"
                         dispatch(TapToTalkEvent.FinalTranscript(text))
                     }
                 }
@@ -872,21 +906,24 @@ class MainActivity : ComponentActivity() {
         val state = tapToTalk.state
         sendButton.isEnabled = state != TapToTalkState.BUSY
         photoButton.isEnabled = state != TapToTalkState.BUSY
+        ring?.state = when (state) { TapToTalkState.LISTENING -> 1; TapToTalkState.BUSY -> 2; else -> 0 }
         listenButton.text = when (state) {
-            TapToTalkState.IDLE, TapToTalkState.STANDBY -> "Start glasses listening"
-            TapToTalkState.LISTENING -> "Listening on glasses (tap again to cancel)"
-            TapToTalkState.BUSY -> "Asking Hermes…"
+            TapToTalkState.IDLE, TapToTalkState.STANDBY -> "Iniciar escuta nos óculos"
+            TapToTalkState.LISTENING -> "Ouvindo… (toque para cancelar)"
+            TapToTalkState.BUSY -> "Hermes pensando…"
         }
-        wakeButton.text = if (tapToTalk.wakeEnabled) "Desligar escuta por voz" else "Ligar escuta por voz (desliga em 10 min sem uso)"
+        wakeButton.text = "Escuta persistente"
+        setLed(wakeButton, if (tapToTalk.wakeEnabled) 1 else 0)
         interactionStatus.text = when {
-            state == TapToTalkState.STANDBY -> "Glasses state: standby — say “Oi, Hermes”"
-            state == TapToTalkState.IDLE && tapToTalk.wakeEnabled -> "Glasses state: idle — wake-up waits for glasses speech"
-            else -> "Glasses state: ${state.name.lowercase()}"
+            state == TapToTalkState.STANDBY -> "Estado: em espera"
+            state == TapToTalkState.IDLE && tapToTalk.wakeEnabled -> "Estado: aguardando voz"
+            else -> "Estado: " + when (state) { TapToTalkState.LISTENING -> "ouvindo"; TapToTalkState.BUSY -> "processando"; else -> "parado" }
         }
     }
 
     private fun handleGlassesError(description: String) {
-        showStatus("Glasses error: $description")
+        Log.w(WAKE_LOG_TAG, "DIAG glasses error: $description")
+        showStatus("Erro nos óculos: $description")
         // Best-effort match: this build could not verify the SDK's real error-code type against
         // the reference implementation (sandboxed away from it), so it matches on the error
         // description text rather than a typed ErrorCode constant. Verify this against a real
@@ -972,7 +1009,7 @@ class MainActivity : ComponentActivity() {
             return null
         }
         val startedAt = SystemClock.elapsedRealtime()
-        showStatus("Taking photo on glasses…")
+        showStatus("Tirando foto…")
         return try {
             val photo = GlassesPhotoCapture.capture(session, PHOTO_RESOLUTION, PHOTO_QUALITY) { fraction ->
                 showStatus("Receiving photo… ${(fraction * 100).toInt()}%")
@@ -1001,6 +1038,79 @@ class MainActivity : ComponentActivity() {
             playCue(ToneGenerator.TONE_PROP_NACK)
             dispatch(TapToTalkEvent.ResponseFailed)
             null
+        }
+    }
+
+
+    private var pendingPhoto: Job? = null
+    private val mediaSound by lazy { android.media.MediaActionSound().also { it.load(android.media.MediaActionSound.SHUTTER_CLICK); it.load(android.media.MediaActionSound.START_VIDEO_RECORDING); it.load(android.media.MediaActionSound.STOP_VIDEO_RECORDING) } }
+    private var photoBusy = false
+
+    /** Foto por clique simples no botao de captura: tira nos oculos e salva em Pictures/HermesGlasses. */
+    private fun takePhotoToGallery() {
+        if (photoBusy || videoStop != null) return
+        val session = deviceSession?.takeIf { it.state.value == DeviceSessionState.STARTED } ?: return
+        photoBusy = true
+        lifecycleScope.launch {
+            try {
+                val granted = Wearables.checkPermissionStatus(DatPermission.CAMERA).fold(
+                    onSuccess = { it == PermissionStatus.Granted }, onFailure = { _, _ -> false })
+                if (!granted) { datCameraPermission.launch(DatPermission.CAMERA); return@launch }
+                mediaSound.play(android.media.MediaActionSound.SHUTTER_CLICK)
+                val photo = GlassesPhotoCapture.capture(session, PHOTO_RESOLUTION, PHOTO_QUALITY)
+                val jpeg = withContext(Dispatchers.Default) { PhotoEncoding.toJpeg(photo.imageData) }
+                val name = "oculos-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".jpg"
+                withContext(Dispatchers.IO) {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/HermesGlasses")
+                    }
+                    val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+                    contentResolver.openOutputStream(uri)!!.use { it.write(jpeg) }
+                }
+                Log.i(WAKE_LOG_TAG, "photo saved: $name (${jpeg.size / 1024} KB)")
+                showStatus("Foto salva: $name")
+            } catch (error: Exception) {
+                Log.w(WAKE_LOG_TAG, "photo to gallery failed: ${error.message}")
+                playCue(ToneGenerator.TONE_PROP_NACK)
+                showStatus(error.message ?: "Photo failed")
+            } finally {
+                photoBusy = false
+            }
+        }
+    }
+
+
+    private var videoStop: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
+    /** Segurar o botao de captura: comeca a gravar video; segurar de novo para. Maximo 5 min. */
+    private fun toggleVideo() {
+        videoStop?.let { it.complete(Unit); return }
+        if (photoBusy) return
+        val session = deviceSession?.takeIf { it.state.value == DeviceSessionState.STARTED } ?: return
+        val stop = kotlinx.coroutines.CompletableDeferred<Unit>()
+        videoStop = stop
+        lifecycleScope.launch {
+            try {
+                val granted = Wearables.checkPermissionStatus(DatPermission.CAMERA).fold(
+                    onSuccess = { it == PermissionStatus.Granted }, onFailure = { _, _ -> false })
+                if (!granted) { datCameraPermission.launch(DatPermission.CAMERA); return@launch }
+                mediaSound.play(android.media.MediaActionSound.START_VIDEO_RECORDING)
+                showStatus("Gravando vídeo (clique para parar)")
+                val name = ai.hermes.glasses.camera.GlassesVideoRecorder.record(session, contentResolver, stop) {
+                    Log.i(WAKE_LOG_TAG, "video: $it")
+                }
+                Log.i(WAKE_LOG_TAG, "video saved: $name")
+                mediaSound.play(android.media.MediaActionSound.STOP_VIDEO_RECORDING)
+                showStatus("Vídeo salvo: $name")
+            } catch (e: Exception) {
+                Log.w(WAKE_LOG_TAG, "video failed: ${e.message}")
+                playCue(ToneGenerator.TONE_PROP_NACK)
+                showStatus(e.message ?: "Video failed")
+            } finally {
+                videoStop = null
+            }
         }
     }
 
@@ -1087,7 +1197,7 @@ class MainActivity : ComponentActivity() {
         findViewById<Button>(R.id.test_bridge).setOnClickListener { testBridge() }
         findViewById<Button>(R.id.clear_session).setOnClickListener {
             settings.clearSession()
-            answer.text = "Conversation cleared."
+            answer.text = "Conversa limpa."
             showStatus("The next question starts a new Hermes session")
         }
     }
@@ -1097,28 +1207,494 @@ class MainActivity : ComponentActivity() {
         status.text = message
     }
 
-    private fun buildUi(): View {
-        val padding = dp(20)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-            setBackgroundColor(0xFFF4F1EA.toInt())
+    private var ring: RingView? = null
+
+    private inner class RingView(c: android.content.Context) : View(c) {
+        var state = 0
+            set(v) { field = v; invalidate() }
+        private var phase = 0f
+        private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val box = android.graphics.RectF()
+        private val clip = android.graphics.Path()
+        private val mx = android.graphics.Matrix()
+        private val am = c.getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
+        private val stream = AudioManager.STREAM_VOICE_CALL
+        private var vol = 0.6f
+        private var dragging = false
+        private var centerDown = false
+        private var lastIdx = -1
+        private var big = 0f; private var ri = 0f
+
+        init {
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+            contentDescription = "Tocar para ouvir. Arraste o anel para mudar o volume."
+            readVolume()
+            android.animation.ValueAnimator.ofFloat(0f, 360f).apply {
+                duration = 2400
+                repeatCount = android.animation.ValueAnimator.INFINITE
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { phase = it.animatedValue as Float; if (state != 0) invalidate() }
+                start()
+            }
         }
 
-        content.addView(TextView(this).apply {
-            text = "Hermes Glasses"
-            textSize = 30f
-            setTextColor(0xFF17223B.toInt())
-        })
-        content.addView(label("Private voice assistant over your tailnet"))
+        private fun range(): Pair<Int, Int> =
+            runCatching { am.getStreamMinVolume(stream) }.getOrDefault(0) to am.getStreamMaxVolume(stream).coerceAtLeast(1)
 
-        bridgeUrl = field("Bridge URL")
-        apiKey = field("Bridge API key").apply {
+        fun readVolume() {
+            val (lo, hi) = range()
+            val cur = am.getStreamVolume(stream)
+            lastIdx = cur
+            vol = ((cur - lo).toFloat() / (hi - lo).coerceAtLeast(1)).coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus && !dragging) readVolume()
+        }
+
+        private fun setFromTouch(x: Float, y: Float) {
+            val a = Math.toDegrees(Math.atan2((y - height / 2f).toDouble(), (x - width / 2f).toDouble())).toFloat()
+            val rel = ((a - G_START) % 360f + 360f) % 360f
+            vol = if (rel <= G_SWEEP) rel / G_SWEEP else if (vol > 0.5f) 1f else 0f
+            val (lo, hi) = range()
+            val idx = Math.round(lo + vol * (hi - lo))
+            if (idx != lastIdx) {
+                lastIdx = idx
+                runCatching { am.setStreamVolume(stream, idx, 0) }
+                performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            }
+            invalidate()
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+            val d = Math.hypot((e.x - width / 2f).toDouble(), (e.y - height / 2f).toDouble()).toFloat()
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (d > ri + dpf(6f) && d < big + dpf(18f)) {
+                        dragging = true; parent?.requestDisallowInterceptTouchEvent(true); setFromTouch(e.x, e.y); return true
+                    }
+                    if (d <= ri + dpf(6f)) { centerDown = true; haptic(); return true }
+                    return false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> { if (dragging) setFromTouch(e.x, e.y); return dragging || centerDown }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (dragging) { dragging = false; readVolume(); return true }
+                    if (centerDown) { centerDown = false; if (d <= ri + dpf(6f)) performClick(); return true }
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> { if (dragging) readVolume(); dragging = false; centerDown = false }
+            }
+            return super.onTouchEvent(e)
+        }
+
+        override fun performClick(): Boolean = super.performClick()
+
+        private fun blur(r: Float) = android.graphics.BlurMaskFilter(dpf(r), android.graphics.BlurMaskFilter.Blur.NORMAL)
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val fill = android.graphics.Paint.Style.FILL
+            val stroke = android.graphics.Paint.Style.STROKE
+            val cx = width / 2f
+            val cy = height / 2f
+            big = minOf(width, height) / 2f - dpf(12f)
+            if (big < dpf(64f)) return
+            p.reset(); p.flags = android.graphics.Paint.ANTI_ALIAS_FLAG
+
+            // base em relevo
+            p.style = fill
+            p.maskFilter = blur(12f)
+            p.color = 0xB30A0C12.toInt(); canvas.drawCircle(cx + dpf(7f), cy + dpf(7f), big, p)
+            p.color = 0x662E3242.toInt(); canvas.drawCircle(cx - dpf(6f), cy - dpf(6f), big, p)
+            p.maskFilter = null
+            p.shader = android.graphics.LinearGradient(cx - big, cy - big, cx + big, cy + big, NM_CARD_A, NM_CARD_B, android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawCircle(cx, cy, big, p)
+            p.shader = null
+
+            // poco escuro
+            val well = big - dpf(10f)
+            p.color = NM_WELL; canvas.drawCircle(cx, cy, well, p)
+            clip.reset(); clip.addCircle(cx, cy, well, android.graphics.Path.Direction.CW)
+            val saved = canvas.save()
+            canvas.clipPath(clip)
+            p.style = stroke; p.strokeWidth = dpf(10f); p.maskFilter = blur(6f)
+            p.color = 0xD90A0C12.toInt(); canvas.drawCircle(cx + dpf(4f), cy + dpf(4f), well + dpf(2f), p)
+            p.color = 0x4D2A2E3E.toInt(); canvas.drawCircle(cx - dpf(3f), cy - dpf(3f), well + dpf(2f), p)
+            canvas.restoreToCount(saved)
+            p.maskFilter = null
+
+            val pulse = 0.55f + 0.45f * Math.sin(Math.toRadians(phase.toDouble() * 2)).toFloat()
+            val sweep = (G_SWEEP * vol).coerceAtLeast(0.5f)
+            val glow = when { dragging -> 0.9f; state == 1 -> pulse; state == 2 -> 0.7f; else -> 0.35f }
+
+            // trilho do volume
+            val ra = well - dpf(11f)
+            box.set(cx - ra, cy - ra, cx + ra, cy + ra)
+            p.style = stroke; p.strokeCap = android.graphics.Paint.Cap.ROUND; p.strokeWidth = dpf(5f)
+            p.color = NM_VIOLET_EMPTY; canvas.drawArc(box, G_START, G_SWEEP, false, p)
+
+            // brilho + arco do volume
+            p.maskFilter = blur(9f); p.strokeWidth = dpf(9f)
+            p.color = withAlpha(NM_VIOLET_400, 0.6f * glow)
+            canvas.drawArc(box, G_START, sweep, false, p)
+            p.maskFilter = null
+            mx.reset(); mx.setRotate(G_START - 4f, cx, cy)
+            val sg = android.graphics.SweepGradient(cx, cy,
+                intArrayOf(NM_ARC_TAIL, NM_ARC_TAIL, NM_VIOLET_400, NM_VIOLET_400),
+                floatArrayOf(0f, 4f / 360f, (G_SWEEP + 4f) / 360f, 1f))
+            sg.setLocalMatrix(mx)
+            p.strokeWidth = dpf(5f); p.color = 0xFFFFFFFF.toInt(); p.shader = sg
+            canvas.drawArc(box, G_START, sweep, false, p)
+            p.shader = null
+
+            // pensando: cometa correndo no trilho
+            if (state == 2) {
+                p.maskFilter = blur(6f); p.strokeWidth = dpf(7f); p.color = withAlpha(NM_VIOLET_300, 0.8f)
+                canvas.drawArc(box, phase * 1.5f, 38f, false, p)
+                p.maskFilter = null; p.strokeWidth = dpf(3f); p.color = NM_VIOLET_300
+                canvas.drawArc(box, phase * 1.5f, 38f, false, p)
+            }
+
+            // marcas
+            val rt = ra - dpf(9f)
+            p.strokeCap = android.graphics.Paint.Cap.BUTT
+            val n = 90
+            for (i in 0..n) {
+                val a = G_START + G_SWEEP * i / n
+                val major = i % 10 == 0
+                val len = if (major) dpf(8f) else dpf(4.5f)
+                p.strokeWidth = if (major) dpf(1.6f) else dpf(1f)
+                val lit = (a - G_START) <= sweep
+                p.color = if (lit) withAlpha(NM_VIOLET_300, 0.45f + 0.4f * glow) else withAlpha(NM_TICK, if (major) 0.9f else 0.55f)
+                val rad = Math.toRadians(a.toDouble())
+                val cs = Math.cos(rad).toFloat(); val sn = Math.sin(rad).toFloat()
+                canvas.drawLine(cx + cs * rt, cy + sn * rt, cx + cs * (rt - len), cy + sn * (rt - len), p)
+            }
+
+            // disco central
+            ri = rt - dpf(16f)
+            p.style = fill; p.maskFilter = blur(8f)
+            p.color = 0xB30A0C12.toInt(); canvas.drawCircle(cx + dpf(4f), cy + dpf(4f), ri, p)
+            p.color = 0x4D2E3242.toInt(); canvas.drawCircle(cx - dpf(3f), cy - dpf(3f), ri, p)
+            p.maskFilter = null
+            p.shader = android.graphics.LinearGradient(cx - ri, cy - ri, cx + ri, cy + ri, NM_DIAL_A, NM_DIAL_B, android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawCircle(cx, cy, ri, p)
+            p.shader = null
+            p.style = stroke; p.strokeWidth = dpf(1.5f)
+            p.color = withAlpha(NM_VIOLET_RING, if (state == 1) 0.4f + 0.6f * pulse else 0.7f)
+            canvas.drawCircle(cx, cy, ri + dpf(4f), p)
+
+            // pegador do volume
+            val end = Math.toRadians((G_START + sweep).toDouble())
+            val hx = cx + ra * Math.cos(end).toFloat()
+            val hy = cy + ra * Math.sin(end).toFloat()
+            p.style = fill
+            p.maskFilter = blur(8f); p.color = withAlpha(NM_VIOLET_400, if (dragging) 0.9f else 0.5f)
+            canvas.drawCircle(hx, hy, dpf(if (dragging) 14f else 11f), p); p.maskFilter = null
+            p.color = 0xFF1A1830.toInt(); canvas.drawCircle(hx, hy, dpf(if (dragging) 9f else 7.5f), p)
+            p.style = stroke; p.strokeWidth = dpf(2.2f); p.color = 0xFFD8CCFF.toInt()
+            canvas.drawCircle(hx, hy, dpf(if (dragging) 9f else 7.5f), p)
+
+            // textos
+            val pct = "${Math.round(vol * 100)}%"
+            p.style = fill
+            p.textAlign = android.graphics.Paint.Align.CENTER
+            p.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            when {
+                dragging -> {
+                    p.color = NM_TEXT_1; p.textSize = dpf(34f); canvas.drawText(pct, cx, cy + dpf(8f), p)
+                    p.color = NM_TEXT_2; p.textSize = dpf(12f); canvas.drawText("volume", cx, cy + dpf(28f), p)
+                }
+                state == 0 -> {
+                    p.color = NM_TEXT_1; p.textSize = dpf(21f); canvas.drawText("Tocar", cx, cy + dpf(2f), p)
+                    p.color = NM_TEXT_2; p.textSize = dpf(13f); canvas.drawText("para ouvir", cx, cy + dpf(22f), p)
+                }
+                else -> {
+                    p.color = NM_TEXT_1; p.textSize = dpf(23f)
+                    canvas.drawText(if (state == 1) "Ouvindo" else "Pensando", cx, cy + dpf(4f), p)
+                    p.textSize = dpf(12f)
+                    p.color = if (state == 1) NM_MINT else NM_VIOLET_TEXT
+                    canvas.drawText(if (state == 1) "● ao vivo" else "● um instante", cx, cy + dpf(26f), p)
+                }
+            }
+            // rotulo do volume no vao de baixo
+            p.color = if (dragging) NM_VIOLET_TEXT else NM_TEXT_3; p.textSize = dpf(11f)
+            p.letterSpacing = 0.15f
+            canvas.drawText("VOL $pct", cx, cy + ra - dpf(2f), p)
+            p.letterSpacing = 0f
+        }
+    }
+
+    private fun withAlpha(c: Int, a: Float): Int = (c and 0x00FFFFFF) or ((255 * a).toInt().coerceIn(0, 255) shl 24)
+
+    private fun dpf(value: Float): Float = value * resources.displayMetrics.density
+
+    /** Superficie neumorfica (guia Obsidian): 0 = relevo, 1 = baixo-relevo, 2 = acento violeta com brilho. */
+    private inner class NeuDrawable(
+        private val mode: Int,
+        private val radiusDp: Float = 20f,
+        private val faceA: Int = NM_CARD_A,
+        private val faceB: Int = NM_CARD_B,
+    ) : android.graphics.drawable.Drawable() {
+        private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val r = android.graphics.RectF()
+        private val tmp = android.graphics.RectF()
+        private val clip = android.graphics.Path()
+
+        private fun blur(v: Float) = android.graphics.BlurMaskFilter(dpf(v), android.graphics.BlurMaskFilter.Blur.NORMAL)
+
+        override fun draw(canvas: android.graphics.Canvas) {
+            val m = dpf(NM_MARGIN.toFloat())
+            r.set(bounds.left + m, bounds.top + m, bounds.right - m, bounds.bottom - m)
+            if (r.width() <= 0f || r.height() <= 0f) return
+            val rad = minOf(dpf(radiusDp), r.height() / 2f)
+            p.reset(); p.flags = android.graphics.Paint.ANTI_ALIAS_FLAG
+            if (mode == 1 || mode == 3) {
+                p.style = android.graphics.Paint.Style.FILL; p.color = faceA
+                canvas.drawRoundRect(r, rad, rad, p)
+                clip.reset(); clip.addRoundRect(r, rad, rad, android.graphics.Path.Direction.CW)
+                val saved = canvas.save()
+                canvas.clipPath(clip)
+                p.style = android.graphics.Paint.Style.STROKE
+                p.strokeWidth = dpf(8f)
+                p.maskFilter = blur(5f)
+                p.color = 0xCC0A0C12.toInt()
+                tmp.set(r); tmp.offset(dpf(3f), dpf(3f)); tmp.inset(-dpf(3f), -dpf(3f))
+                canvas.drawRoundRect(tmp, rad, rad, p)
+                p.color = 0x592A2E3E.toInt()
+                tmp.set(r); tmp.offset(-dpf(2f), -dpf(2f)); tmp.inset(-dpf(3f), -dpf(3f))
+                canvas.drawRoundRect(tmp, rad, rad, p)
+                canvas.restoreToCount(saved)
+                p.maskFilter = null
+                p.strokeWidth = dpf(1f)
+                p.color = if (mode == 3) withAlpha(NM_VIOLET_RING, 0.55f) else 0x802A2E3E.toInt()
+                tmp.set(r); tmp.inset(dpf(0.5f), dpf(0.5f))
+                canvas.drawRoundRect(tmp, rad, rad, p)
+                return
+            }
+            // sombras opostas
+            p.style = android.graphics.Paint.Style.FILL
+            p.maskFilter = blur(10f)
+            p.color = 0xD9080A10.toInt()
+            tmp.set(r); tmp.offset(dpf(6f), dpf(7f)); canvas.drawRoundRect(tmp, rad, rad, p)
+            if (mode == 2) {
+                p.maskFilter = blur(11f)
+                p.color = 0xA69673F1.toInt()
+                tmp.set(r); tmp.offset(0f, dpf(3f)); canvas.drawRoundRect(tmp, rad, rad, p)
+            } else {
+                p.color = 0x8C353A4C.toInt()
+                tmp.set(r); tmp.offset(-dpf(5f), -dpf(5f)); canvas.drawRoundRect(tmp, rad, rad, p)
+            }
+            p.maskFilter = null
+            p.shader = android.graphics.LinearGradient(r.left, r.top, r.right, r.bottom, faceA, faceB, android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawRoundRect(r, rad, rad, p)
+            // face abaulada: luz em cima, sombra suave embaixo
+            p.shader = android.graphics.LinearGradient(0f, r.top, 0f, r.bottom,
+                intArrayOf(0x1FFFFFFF, 0x00FFFFFF, 0x00000000, 0x29000000), floatArrayOf(0f, 0.45f, 0.6f, 1f),
+                android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawRoundRect(r, rad, rad, p)
+            // filete de luz no topo e na esquerda
+            p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = dpf(1f)
+            val edge = if (mode == 2) 0x99E2D6FF.toInt() else NM_EDGE
+            p.shader = android.graphics.LinearGradient(r.left, r.top, r.left + r.width() * 0.5f, r.top + r.height() * 0.5f,
+                edge, edge and 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP)
+            tmp.set(r); tmp.inset(dpf(0.5f), dpf(0.5f))
+            canvas.drawRoundRect(tmp, rad, rad, p)
+            p.shader = null
+        }
+
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    private fun neuInset(radius: Float = 20f) = NeuDrawable(1, radius, NM_INSET, NM_INSET)
+
+    private val vibrator by lazy {
+        if (Build.VERSION.SDK_INT >= 31) getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator
+        else @Suppress("DEPRECATION") getSystemService(android.os.Vibrator::class.java)
+    }
+
+    /** Vibracao leve e curta, como a do teclado. */
+    private fun haptic() {
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        runCatching {
+            val fx = if (v.hasAmplitudeControl()) android.os.VibrationEffect.createOneShot(14, 70)
+            else android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK)
+            v.vibrate(fx)
+        }
+    }
+
+    /** Peso fisico: afunda ao tocar e vibra leve. Nao consome o toque (o clique segue normal). */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun pressFeel(v: View) {
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (view.isEnabled) haptic()
+                    view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(70).start()
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(140)
+                        .setInterpolator(android.view.animation.OvershootInterpolator(2.2f)).start()
+            }
+            false
+        }
+    }
+
+    /** weight: 2 = principal, 1 = interruptor, 0 = secundario. */
+    private fun neuButton(b: Button, primary: Boolean = false, weight: Int = if (primary) 2 else 0) {
+        b.isAllCaps = false
+        b.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        b.stateListAnimator = null
+        val m = dp(NM_MARGIN)
+        when (weight) {
+            2 -> { b.textSize = 17f; b.setPadding(m + dp(18), m + dp(17), m + dp(18), m + dp(17)) }
+            1 -> { b.textSize = 14f; b.setPadding(m + dp(10), m + dp(14), m + dp(8), m + dp(14)) }
+            else -> { b.textSize = 14f; b.setPadding(m + dp(14), m + dp(11), m + dp(14), m + dp(11)) }
+        }
+        b.setTextColor(when {
+            primary -> android.content.res.ColorStateList.valueOf(0xFFFFFFFF.toInt())
+            weight == 1 -> android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_activated), intArrayOf()), intArrayOf(NM_TEXT_1, NM_ICON))
+            else -> android.content.res.ColorStateList.valueOf(NM_TEXT_2)
+        })
+        b.background = android.graphics.drawable.StateListDrawable().apply {
+            if (primary) {
+                addState(intArrayOf(android.R.attr.state_pressed), NeuDrawable(1, 999f, 0xFF5B41BE.toInt(), 0xFF5B41BE.toInt()))
+                addState(intArrayOf(), NeuDrawable(2, 999f, 0xFFA286F6.toInt(), 0xFF7458DC.toInt()))
+            } else {
+                addState(intArrayOf(android.R.attr.state_activated), NeuDrawable(3, 999f, 0xFF1C1A38.toInt(), 0xFF1C1A38.toInt()))
+                addState(intArrayOf(android.R.attr.state_pressed), neuInset(999f))
+                addState(intArrayOf(), NeuDrawable(0, 999f))
+            }
+        }
+        pressFeel(b)
+    }
+
+    private fun neuCard(t: TextView, textColor: Int, size: Float, raised: Boolean) {
+        t.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+        t.setTextColor(textColor)
+        t.textSize = size
+        t.setLineSpacing(0f, 1.15f)
+        t.background = if (raised) NeuDrawable(0, 22f) else neuInset(22f)
+        val m = dp(NM_MARGIN)
+        t.setPadding(m + dp(20), m + dp(18), m + dp(20), m + dp(18))
+    }
+
+    /** LED de estado: 0 apagado, 1 aceso (menta), 2 conectando (violeta). */
+    private inner class LedDrawable(private val mode: Int) : android.graphics.drawable.Drawable() {
+        private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        override fun draw(canvas: android.graphics.Canvas) {
+            val cx = bounds.exactCenterX(); val cy = bounds.exactCenterY()
+            val r = dpf(4.5f)
+            p.reset(); p.flags = android.graphics.Paint.ANTI_ALIAS_FLAG
+            p.style = android.graphics.Paint.Style.FILL
+            if (mode == 0) {
+                p.color = 0xFF0E1018.toInt(); canvas.drawCircle(cx, cy, r + dpf(1.5f), p)
+                p.color = 0xFF343849.toInt(); canvas.drawCircle(cx, cy, r, p)
+                p.color = 0x33FFFFFF; canvas.drawCircle(cx - r * 0.3f, cy - r * 0.3f, r * 0.35f, p)
+                return
+            }
+            val c = if (mode == 1) NM_MINT else NM_VIOLET_400
+            p.maskFilter = android.graphics.BlurMaskFilter(dpf(6f), android.graphics.BlurMaskFilter.Blur.NORMAL)
+            p.color = withAlpha(c, 0.75f); canvas.drawCircle(cx, cy, r + dpf(3f), p)
+            p.maskFilter = null
+            p.color = c; canvas.drawCircle(cx, cy, r, p)
+            p.color = 0xCCFFFFFF.toInt(); canvas.drawCircle(cx - r * 0.3f, cy - r * 0.3f, r * 0.38f, p)
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    private fun setLed(b: Button, mode: Int) {
+        val d = LedDrawable(mode).apply { setBounds(0, 0, dp(20), dp(20)) }
+        b.setCompoundDrawables(d, null, null, null)
+        b.compoundDrawablePadding = dp(2)
+        b.isActivated = mode == 1
+    }
+
+    private fun dot(color: Int, wDp: Int, hDp: Int) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(color); cornerRadius = dpf(99f); setSize(dp(wDp), dp(hDp))
+    }
+
+    private lateinit var nameField: EditText
+    private var greetView: TextView? = null
+    private var greetHello = ""
+
+    private fun updateGreeting() {
+        val name = settings.userName.trim()
+        val txt = if (name.isEmpty()) greetHello else "$greetHello, $name"
+        val sp = android.text.SpannableString(txt)
+        if (name.isNotEmpty()) sp.setSpan(android.text.style.ForegroundColorSpan(NM_VIOLET_TEXT), greetHello.length + 2, txt.length, 0)
+        greetView?.text = sp
+    }
+
+    private var advOverlay: View? = null
+    private var advClose: (() -> Unit)? = null
+
+    private fun buildUi(): View {
+        val m = dp(NM_MARGIN)
+        val side = dp(22) - m
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(side, dp(8), side, dp(4))
+        }
+
+        // topo: logo Hermes + nome + saudacao + botao de ajustes
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val logo = ImageView(this).apply {
+            setImageDrawable(androidx.core.graphics.drawable.RoundedBitmapDrawableFactory.create(
+                resources, BitmapFactory.decodeResource(resources, R.drawable.hermes_girl),
+            ).apply { isCircular = true; setAntiAlias(true) })
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            // mesmo botao em relevo da engrenagem, logo padrao no centro, sem clique
+            background = NeuDrawable(0, 999f)
+            val pad = dp(NM_MARGIN) + dp(9)
+            setPadding(pad, pad, pad, pad)
+            isClickable = false
+            isFocusable = false
+            contentDescription = "Hermes"
+        }
+        header.addView(logo, LinearLayout.LayoutParams(dp(50) + 2 * m, dp(50) + 2 * m))
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(2), 0, 0, 0) }
+        titles.addView(TextView(this).apply {
+            text = "Hermes Meta Glasses"
+            textSize = 13f
+            letterSpacing = 0.06f
+            maxLines = 1
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            setTextColor(NM_TEXT_2)
+            setPadding(0, 0, 0, dp(2))
+        })
+        val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val hello = when { h < 5 -> "Boa noite"; h < 12 -> "Bom dia"; h < 18 -> "Boa tarde"; else -> "Boa noite" }
+        greetHello = hello
+        titles.addView(TextView(this).apply {
+            greetView = this
+            textSize = 23f
+            maxLines = 1
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            letterSpacing = -0.01f
+            setTextColor(NM_TEXT_1)
+        })
+        header.addView(titles, LinearLayout.LayoutParams(0, wrap, 1f))
+        val advToggle = Button(this).apply { text = "\u2699\uFE0E"; contentDescription = "Avançado" }
+        header.addView(advToggle, LinearLayout.LayoutParams(dp(50) + 2 * m, dp(50) + 2 * m))
+        col.addView(header, LinearLayout.LayoutParams(match, wrap))
+
+        // elementos sem lugar na tela (ids usados no codigo)
+        bridgeUrl = field("Endereço do servidor")
+        apiKey = field("Chave do servidor").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        content.addView(bridgeUrl)
-        content.addView(apiKey)
-
         language = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
@@ -1126,52 +1702,190 @@ class MainActivity : ComponentActivity() {
                 listOf("Português", "English", "हिन्दी", "Français"),
             )
         }
-        content.addView(language, rowParams())
+        val testBridgeBtn = Button(this).apply { id = R.id.test_bridge; text = "Testar servidor" }
+        photoButton = Button(this).apply { text = "Olhar"; visibility = View.GONE }
+        photoPreview = ImageView(this).apply { adjustViewBounds = true; visibility = View.GONE }
+        val clearBtn = Button(this).apply { id = R.id.clear_session; text = "Nova conversa" }
+        val hidden = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        hidden.addView(testBridgeBtn); hidden.addView(photoButton); hidden.addView(photoPreview); hidden.addView(clearBtn)
+        col.addView(hidden)
 
-        content.addView(Button(this).apply { id = R.id.test_bridge; text = "Test Mac bridge" }, rowParams())
-        registrationButton = Button(this).apply { text = "Connect Meta glasses" }
-        listenButton = Button(this).apply { text = "Start glasses listening" }
-        content.addView(registrationButton, rowParams())
-        content.addView(listenButton, rowParams())
-        wakeButton = Button(this).apply { text = "Ligar escuta por voz (desliga em 10 min sem uso)" }
-        content.addView(wakeButton, rowParams())
+        // mostrador central: ocupa o espaco que sobrar
+        val ringView = RingView(this)
+        ring = ringView
+        col.addView(ringView, LinearLayout.LayoutParams(match, 0, 1f))
 
-        updateAppButton = Button(this).apply {
-            text = "Update Meta AI app on glasses"
-            // Sempre visível: o erro de sessão START_ERROR_DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED
-            // não passa por handleGlassesError.
-            visibility = View.VISIBLE
+        interactionStatus = label("Estado: parado").apply {
+            textSize = 13f; gravity = Gravity.CENTER; setTextColor(NM_TEXT_2); setPadding(0, 0, 0, dp(2)); maxLines = 1
         }
-        content.addView(updateAppButton, rowParams())
+        col.addView(interactionStatus, LinearLayout.LayoutParams(match, wrap))
 
-        transcript = label("Glasses transcript will appear here.")
-        content.addView(transcript)
+        listenButton = Button(this).apply { text = "Iniciar escuta nos óculos" }
+        col.addView(listenButton, LinearLayout.LayoutParams(match, wrap))
+        ringView.setOnClickListener { listenButton.performClick() }
 
-        interactionStatus = label("Glasses state: idle").apply { textSize = 14f }
-        content.addView(interactionStatus)
+        registrationButton = Button(this).apply { text = "Óculos" }
+        wakeButton = Button(this).apply { text = "Escuta persistente" }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(registrationButton, LinearLayout.LayoutParams(0, wrap, 1f))
+        row.addView(wakeButton, LinearLayout.LayoutParams(0, wrap, 1f))
+        col.addView(row, LinearLayout.LayoutParams(match, wrap))
 
-        prompt = field("Or type a question")
-        content.addView(prompt)
-        sendButton = Button(this).apply { text = "Ask Hermes" }
-        content.addView(sendButton, rowParams())
-        photoButton = Button(this).apply { text = "Look: ask Hermes about what I see" }
-        content.addView(photoButton, rowParams())
-        photoPreview = ImageView(this).apply {
-            adjustViewBounds = true
+        // conversa (resposta longa rola dentro do proprio cartao)
+        transcript = label("Sua última fala aparece aqui.").apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        col.addView(transcript, LinearLayout.LayoutParams(match, wrap))
+        answer = label("A última resposta do Hermes aparece aqui.").apply {
+            maxLines = 5
+            movementMethod = android.text.method.ScrollingMovementMethod()
+            isVerticalScrollBarEnabled = true
+        }
+        col.addView(answer, LinearLayout.LayoutParams(match, wrap))
+
+        // pergunta digitada + enviar na mesma linha
+        prompt = field("Ou digite uma pergunta")
+        sendButton = Button(this).apply { text = "Perguntar" }
+        val ask = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        ask.addView(prompt, LinearLayout.LayoutParams(0, wrap, 1f))
+        ask.addView(sendButton, LinearLayout.LayoutParams(wrap, wrap))
+        col.addView(ask, LinearLayout.LayoutParams(match, wrap))
+
+        status = label("Iniciando…").apply {
+            setPadding(0, dp(2), 0, dp(2))
+            gravity = Gravity.CENTER
+            setTextColor(NM_MINT)
+            textSize = 12f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setCompoundDrawables(dot(NM_MINT, 7, 7).apply { setBounds(0, 0, dp(7), dp(7)) }, null, null, null)
+            compoundDrawablePadding = dp(8)
+        }
+        col.addView(status, LinearLayout.LayoutParams(wrap, wrap).apply { gravity = Gravity.CENTER_HORIZONTAL })
+
+        // Avancado: painel por cima da tela, aberto pela engrenagem
+        updateAppButton = Button(this).apply { text = "Atualizar app Meta AI nos óculos"; visibility = View.VISIBLE }
+        val overlay = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(0xCC0B0D13.toInt())
             visibility = View.GONE
+            isClickable = true
         }
-        content.addView(photoPreview, rowParams())
-        content.addView(Button(this).apply { id = R.id.clear_session; text = "New conversation" }, rowParams())
-
-        answer = label("Hermes's answer will appear here.").apply { textSize = 18f }
-        content.addView(answer)
-        status = label("Starting…").apply {
-            setPadding(0, dp(20), 0, dp(24))
-            setTextColor(0xFF275DAD.toInt())
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = NeuDrawable(0, 28f)
+            setPadding(m + dp(14), m + dp(16), m + dp(14), m + dp(12))
+            isClickable = true
         }
-        content.addView(status)
+        panel.addView(TextView(this).apply {
+            text = "Configurações"; textSize = 18f; setTextColor(NM_TEXT_1)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            setPadding(m, 0, 0, dp(4))
+        })
+        nameField = field("Ex.: Maria").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            setText(settings.userName)
+        }
+        bridgeUrl.hint = "Ex.: http://100.x.y.z:8788"
+        apiKey.hint = "Cole a chave aqui"
+        fun title(txt: String) = TextView(this).apply {
+            text = txt; textSize = 14f; setTextColor(NM_TEXT_1)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            setPadding(m + dp(4), dp(10), 0, 0)
+        }
+        fun help(txt: String) = TextView(this).apply {
+            text = txt; textSize = 12f; setTextColor(NM_TEXT_2); setLineSpacing(0f, 1.1f)
+            setPadding(m + dp(4), dp(2), m, 0)
+        }
+        val closeBtn = Button(this).apply { text = "Salvar e fechar" }
+        val items = listOf<View>(
+            title("Seu primeiro nome"),
+            help("Aparece na saudação do topo."),
+            nameField,
+            title("Endereço do computador (servidor Hermes)"),
+            help("IP do computador onde o Hermes roda, visto pelo Tailscale, com a porta 8788. O celular precisa estar com o Tailscale ligado."),
+            bridgeUrl,
+            title("Chave de acesso do servidor"),
+            help("Senha que libera o app a conversar com o servidor. É o BRIDGE_API_KEY do arquivo .env do computador. Não é a senha da Meta nem do Tailscale."),
+            apiKey,
+            title("Idioma da conversa"),
+            language,
+            updateAppButton,
+            closeBtn,
+        )
+        for (v in items) panel.addView(v, LinearLayout.LayoutParams(match, wrap))
+        val panelScroll = ScrollView(this).apply { isFillViewport = false; addView(panel) }
+        overlay.addView(panelScroll, android.widget.FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM).apply {
+            setMargins(side, 0, side, dp(8))
+        })
+        fun showAdv(open: Boolean) {
+            overlay.visibility = if (open) View.VISIBLE else View.GONE
+            if (!open) {
+                settings.userName = nameField.text.toString().trim().split(" ").firstOrNull().orEmpty()
+                nameField.setText(settings.userName)
+                runCatching {
+                    val url = bridgeUrl.text.toString().trim()
+                    if (url.isNotEmpty()) settings.bridgeUrl = BridgeEndpoint.normalize(url)
+                    settings.saveApiKey(apiKey.text.toString().trim())
+                    settings.language = selectedLanguage()
+                }
+                updateGreeting()
+            }
+            if (!open) {
+                val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                imm?.hideSoftInputFromWindow(overlay.windowToken, 0)
+            }
+        }
+        advToggle.setOnClickListener { showAdv(overlay.visibility != View.VISIBLE) }
+        closeBtn.setOnClickListener { showAdv(false) }
+        overlay.setOnClickListener { showAdv(false) }
+        advOverlay = overlay
+        advClose = { showAdv(false) }
 
-        return ScrollView(this).apply { addView(content) }
+        // estilo
+        neuButton(listenButton, primary = true)
+        neuButton(registrationButton, weight = 1)
+        neuButton(wakeButton, weight = 1)
+        neuButton(sendButton)
+        neuButton(advToggle)
+        neuButton(updateAppButton)
+        neuButton(closeBtn)
+        setLed(registrationButton, 0)
+        setLed(wakeButton, 0)
+        for (b in listOf(registrationButton, wakeButton)) {
+            b.maxLines = 1
+            androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(b, 10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        }
+        advToggle.setPadding(0, 0, 0, 0)
+        advToggle.textSize = 20f
+        advToggle.setTextColor(NM_TEXT_2)
+        neuCard(transcript, NM_TEXT_2, 14f, raised = false)
+        neuCard(answer, NM_TEXT_1, 16f, raised = true)
+        transcript.setPadding(m + dp(18), m + dp(10), m + dp(18), m + dp(10))
+        answer.setPadding(m + dp(18), m + dp(12), m + dp(18), m + dp(12))
+        for (e in listOf(bridgeUrl, apiKey, prompt, nameField)) {
+            e.typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+            e.setTextColor(NM_TEXT_1); e.setHintTextColor(NM_TEXT_3)
+            e.background = neuInset(999f)
+            e.setPadding(m + dp(18), m + dp(12), m + dp(18), m + dp(12))
+        }
+        language.background = neuInset(999f)
+        language.setPadding(m + dp(14), m + dp(10), m + dp(14), m + dp(10))
+
+        val root = android.widget.FrameLayout(this).apply {
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(NM_BG_TOP, NM_BG, NM_BG_DEEP),
+            )
+        }
+        root.addView(col, android.widget.FrameLayout.LayoutParams(match, match))
+        root.addView(overlay, android.widget.FrameLayout.LayoutParams(match, match))
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { v, wi ->
+            val bars = wi.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout())
+            val ime = wi.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            androidx.core.view.WindowInsetsCompat.CONSUMED
+        }
+        return root
     }
 
     private fun field(hintText: String) = EditText(this).apply {
@@ -1184,18 +1898,51 @@ class MainActivity : ComponentActivity() {
         text = value
         textSize = 16f
         gravity = Gravity.START
-        setTextColor(0xFF39445D.toInt())
+        setTextColor(NM_TEXT_1)
+        typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
         setPadding(0, dp(8), 0, dp(8))
     }
 
     private fun rowParams() = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
         LinearLayout.LayoutParams.WRAP_CONTENT,
-    ).apply { topMargin = dp(10) }
+    ).apply { topMargin = 0 }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
+        const val NM_MARGIN = 12
+        const val G_START = 135f
+        const val G_SWEEP = 270f
+        const val NM_BG_TOP = 0xFF1D212C.toInt()
+        const val NM_BG = 0xFF1C202B.toInt()
+        const val NM_BG_DEEP = 0xFF171B24.toInt()
+        const val NM_CARD_A = 0xFF212532.toInt()
+        const val NM_CARD_B = 0xFF1A1D28.toInt()
+        const val NM_INSET = 0xFF121524.toInt()
+        const val NM_EDGE = 0xFF3A3E50.toInt()
+        const val NM_WELL = 0xFF151521.toInt()
+        const val NM_DIAL_A = 0xFF2B2E3D.toInt()
+        const val NM_DIAL_B = 0xFF222530.toInt()
+        const val NM_TICK = 0xFF4A4E60.toInt()
+        const val NM_VIOLET_300 = 0xFFC4AFFE.toInt()
+        const val NM_VIOLET_400 = 0xFF9673F1.toInt()
+        const val NM_VIOLET_RING = 0xFF6A55C8.toInt()
+        const val NM_VIOLET_EMPTY = 0xFF2B2A49.toInt()
+        const val NM_ARC_TAIL = 0xFF4D3E93.toInt()
+        const val NM_VIOLET_TEXT = 0xFFAA94E9.toInt()
+        const val NM_MINT = 0xFF63F3D8.toInt()
+        const val NM_TEXT_1 = 0xFFE9ECF3.toInt()
+        const val NM_TEXT_2 = 0xFF989FB1.toInt()
+        const val NM_TEXT_3 = 0xFF626574.toInt()
+        const val NM_ICON = 0xFFB8BBCC.toInt()
+        const val CY_BG = 0xFF08090A.toInt()
+        const val CY_PANEL = 0xFF0F1011.toInt()
+        const val CY_CYAN = 0xFF7170FF.toInt()
+        const val CY_MAGENTA = 0xFF5E6AD2.toInt()
+        const val CY_GREEN = 0xFF10B981.toInt()
+        const val CY_YELLOW = 0xFF8A8F98.toInt()
+        const val CY_TEXT = 0xFFD0D6E0.toInt()
         const val REARM_DELAY_MS = 1_500L
         const val RESTART_GAP_MS = 1_500L
         const val CUE_PLAY_MS = 900L
