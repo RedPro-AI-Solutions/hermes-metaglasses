@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/img/redpro-ai-academy.png" alt="RedPro AI Academy" width="280">
+</p>
+
 # Ray-Ban Meta Glasses + Hermes
 
 > 🇧🇷 **Em português:** o guia completo, do cadastro como desenvolvedor da Meta até a solução dos
